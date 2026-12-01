@@ -1159,7 +1159,7 @@ class _NonEmptyPath(click.Path):
 @click.option(
     "--freesurfer_license",
     "--fs-license-file",
-    type=click.Path(exists=True, resolve_path=True),
+    type=click.Path(exists=True, dir_okay=False, resolve_path=True),
     help="Path to FreeSurfer license file.",
 )
 @click.option("--skip-bids-validation", is_flag=True, help="Skip BIDS validation.")
