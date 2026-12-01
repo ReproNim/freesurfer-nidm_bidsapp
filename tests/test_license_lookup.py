@@ -257,3 +257,38 @@ def test_broken_link_at_the_docker_location_is_an_error(tmp_path):
     docker.symlink_to(tmp_path / "annex-not-fetched")
     with pytest.raises(FileNotFoundError, match="is a broken link"):
         make_wrapper(tmp_path, {"FREESURFER_HOME": str(tmp_path)}, docker_license=docker)
+
+
+def _bundled_home(tmp_path):
+    fs_home = tmp_path / "fshome"
+    fs_home.mkdir()
+    (fs_home / "license.txt").write_text("bundled")
+    return fs_home
+
+
+def test_directory_at_the_image_default_is_an_error(tmp_path):
+    # A failed bind at the images' own FS_LICENSE path must not fall through
+    # to the bundled license.
+    image = tmp_path / "SGLR" / "license.txt"
+    image.mkdir(parents=True)
+    with pytest.raises(IsADirectoryError, match="is a directory, not a file"):
+        make_wrapper(tmp_path, {"FREESURFER_HOME": str(_bundled_home(tmp_path)),
+                                "FS_LICENSE": str(image)}, image_license=image)
+
+
+def test_broken_link_at_the_image_default_is_an_error(tmp_path):
+    image = tmp_path / "SGLR" / "license.txt"
+    image.parent.mkdir()
+    image.symlink_to(tmp_path / "missing")
+    with pytest.raises(FileNotFoundError, match="broken link"):
+        make_wrapper(tmp_path, {"FREESURFER_HOME": str(_bundled_home(tmp_path)),
+                                "FS_LICENSE": str(image)}, image_license=image)
+
+
+def test_file_bound_at_the_image_default_is_used(tmp_path):
+    image = tmp_path / "SGLR" / "license.txt"
+    image.parent.mkdir()
+    image.write_text("bound")
+    _, used = make_wrapper(tmp_path, {"FREESURFER_HOME": str(_bundled_home(tmp_path)),
+                                      "FS_LICENSE": str(image)}, image_license=image)
+    assert used == str(image)
