@@ -3,6 +3,7 @@
 
 import logging
 import os
+import re
 from unittest.mock import patch
 
 import pytest
@@ -10,7 +11,8 @@ import pytest
 from src.freesurfer.wrapper import FreeSurferWrapper
 
 
-def make_wrapper(tmp_path, env, license_file=None, cwd=None, docker_license=None):
+def make_wrapper(tmp_path, env, license_file=None, cwd=None, docker_license=None,
+                 image_license=None):
     """Build a wrapper under a controlled environment (no FS_LICENSE, HOME in tmp).
 
     The Docker location is moved to a tmp path (absent unless docker_license is
@@ -25,8 +27,10 @@ def make_wrapper(tmp_path, env, license_file=None, cwd=None, docker_license=None
     full_env = {"HOME": str(home)}
     full_env.update(env)
     docker = str(docker_license or tmp_path / "no-docker-license.txt")
+    image = str(image_license or tmp_path / "SGLR" / "license.txt")
     with patch.dict(os.environ, full_env, clear=True), \
             patch("src.freesurfer.wrapper.DOCKER_LICENSE", docker), \
+            patch("src.freesurfer.wrapper.IMAGE_FS_LICENSE", image), \
             patch("src.freesurfer.wrapper.get_freesurfer_version", return_value="x"):
         if cwd is not None:
             old = os.getcwd()
@@ -96,22 +100,23 @@ def test_fs_license_env_wins_over_docker_location(tmp_path):
     assert used == str(lic)
 
 
-def test_docker_location_is_used_when_fs_license_names_nothing(tmp_path):
+def test_docker_location_is_used_when_fs_license_is_the_unbound_image_default(tmp_path):
     docker = tmp_path / "docker.txt"
     docker.write_text("docker")
+    image = tmp_path / "SGLR" / "license.txt"
     _, used = make_wrapper(
         tmp_path,
-        {"FREESURFER_HOME": str(tmp_path), "FS_LICENSE": str(tmp_path / "gone.txt")},
-        docker_license=docker)
+        {"FREESURFER_HOME": str(tmp_path), "FS_LICENSE": str(image)},
+        docker_license=docker, image_license=image)
     assert used == str(docker)
 
 
-@pytest.mark.parametrize("value", ["", "MISSING"])
-def test_fs_license_env_naming_nothing_falls_back_to_the_fixed_locations(tmp_path, value):
-    # The images always export FS_LICENSE, so a path with nothing bound at it is
-    # the normal state and must not block the fixed locations.
-    if value == "MISSING":
-        value = str(tmp_path / "nothing-here.txt")
+@pytest.mark.parametrize("value", ["", "IMAGE_DEFAULT"])
+def test_empty_or_unbound_image_default_fs_license_falls_back_to_the_fixed_locations(tmp_path, value):
+    # The images always export FS_LICENSE, so their own path with nothing bound
+    # at it is the normal state and must not block the fixed locations.
+    if value == "IMAGE_DEFAULT":
+        value = str(tmp_path / "SGLR" / "license.txt")
     fs_home = tmp_path / "fshome"
     fs_home.mkdir()
     (fs_home / "license.txt").write_text("home")
@@ -149,21 +154,63 @@ def test_relative_fs_license_env_is_exported_as_an_absolute_path(tmp_path):
     assert os.path.isabs(used)
 
 
-def test_missing_fs_license_is_a_warning_unless_it_is_the_image_default(tmp_path, caplog):
+@pytest.mark.parametrize("value", ["ABSOLUTE", "relative/gone.txt"])
+def test_fs_license_naming_nothing_is_an_error_even_with_a_bundled_license(tmp_path, value):
+    # A typo in FS_LICENSE must not end on the license bundled with FreeSurfer.
+    fs_home = tmp_path / "fshome"
+    fs_home.mkdir()
+    (fs_home / "license.txt").write_text("bundled")
+    docker = tmp_path / "docker.txt"
+    docker.write_text("docker")
+    if value == "ABSOLUTE":
+        value = str(tmp_path / "gone.txt")
+    with pytest.raises(FileNotFoundError, match="FS_LICENSE is set to " + re.escape(value)):
+        make_wrapper(tmp_path, {"FREESURFER_HOME": str(fs_home), "FS_LICENSE": value},
+                     docker_license=docker, cwd=tmp_path)
+
+
+def test_unbound_image_default_is_logged_at_info(tmp_path, caplog):
     fs_home = tmp_path / "fshome"
     fs_home.mkdir()
     (fs_home / "license.txt").write_text("home")
-    other = tmp_path / "gone.txt"
-    with caplog.at_level(logging.INFO, logger="freesurfer-bidsapp.wrapper"):
-        make_wrapper(tmp_path, {"FREESURFER_HOME": str(fs_home), "FS_LICENSE": str(other)})
-    records = [r for r in caplog.records if "FS_LICENSE is set to" in r.getMessage()]
-    assert [r.levelno for r in records] == [logging.WARNING]
-    caplog.clear()
     with caplog.at_level(logging.INFO, logger="freesurfer-bidsapp.wrapper"):
         make_wrapper(tmp_path, {"FREESURFER_HOME": str(fs_home),
-                                "FS_LICENSE": "/SGLR/FREESURFER_HOME/license.txt"})
+                                "FS_LICENSE": str(tmp_path / "SGLR" / "license.txt")})
     records = [r for r in caplog.records if "FS_LICENSE is set to" in r.getMessage()]
     assert [r.levelno for r in records] == [logging.INFO]
+
+
+def test_the_real_image_default_path_is_the_one_the_images_export():
+    from src.freesurfer import wrapper
+    assert wrapper.IMAGE_FS_LICENSE == "/SGLR/FREESURFER_HOME/license.txt"
+
+
+def test_option_naming_a_directory_is_an_error(tmp_path):
+    (tmp_path / "license-dir").mkdir()
+    fs_home = tmp_path / "fshome"
+    fs_home.mkdir()
+    (fs_home / "license.txt").write_text("bundled")
+    with pytest.raises(IsADirectoryError, match="is a directory, not a file"):
+        make_wrapper(tmp_path, {"FREESURFER_HOME": str(fs_home)},
+                     license_file=str(tmp_path / "license-dir"))
+
+
+def test_cli_option_refuses_a_directory(tmp_path):
+    from click.testing import CliRunner
+    from src.run import cli
+    (tmp_path / "license-dir").mkdir()
+    result = CliRunner().invoke(
+        cli, [str(tmp_path), str(tmp_path / "out"), "participant",
+              "--fs-license-file", str(tmp_path / "license-dir")])
+    assert result.exit_code == 2
+    assert "is a directory" in result.output
+
+
+def test_relative_freesurfer_home_license_is_exported_as_an_absolute_path(tmp_path):
+    (tmp_path / "fshome").mkdir()
+    (tmp_path / "fshome" / "license.txt").write_text("home")
+    _, used = make_wrapper(tmp_path, {"FREESURFER_HOME": "fshome"}, cwd=tmp_path)
+    assert used == str(tmp_path / "fshome" / "license.txt")
 
 
 def test_empty_fs_license_env_is_ignored_silently(tmp_path, caplog):
@@ -175,12 +222,12 @@ def test_empty_fs_license_env_is_ignored_silently(tmp_path, caplog):
     assert not [r for r in caplog.records if "FS_LICENSE is set to" in r.getMessage()]
 
 
-def test_fs_license_env_naming_nothing_and_no_other_license_fails(tmp_path):
+def test_unbound_image_default_and_no_other_license_fails(tmp_path):
     with pytest.raises(FileNotFoundError, match="FreeSurfer license not found"):
         make_wrapper(
             tmp_path,
             {"FREESURFER_HOME": str(tmp_path / "empty"),
-             "FS_LICENSE": str(tmp_path / "nothing-here.txt")})
+             "FS_LICENSE": str(tmp_path / "SGLR" / "license.txt")})
 
 
 def test_dotdot_after_a_symlinked_directory_names_the_file_the_kernel_opens(tmp_path):

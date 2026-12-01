@@ -244,6 +244,14 @@ class FreeSurferWrapper:
         os.environ["SUBJECTS_DIR"] = str(self.freesurfer_dir)
 
         if self.freesurfer_license:
+            if os.path.isdir(self.freesurfer_license):
+                # "docker run -v host:/license.txt" creates a directory here
+                # when the host path does not exist.
+                logger.error(f"FreeSurfer license {self.freesurfer_license} is a directory, not a file")
+                raise IsADirectoryError(
+                    f"FreeSurfer license {self.freesurfer_license} is a directory, not a file "
+                    "(a Docker -v mount creates one when the host path does not exist)"
+                )
             if os.path.exists(self.freesurfer_license):
                 os.environ["FS_LICENSE"] = str(self.freesurfer_license)
                 logger.info(f"Using provided FreeSurfer license: {self.freesurfer_license}")
@@ -252,11 +260,17 @@ class FreeSurferWrapper:
                 raise FileNotFoundError(f"FreeSurfer license not found at: {self.freesurfer_license}")
         else:
             # $FS_LICENSE first, then the standard locations. An empty FS_LICENSE
-            # is ignored. The images export FS_LICENSE whether or not a license is
-            # bound there, so a value naming nothing is skipped; one naming a
-            # directory is an error, like a directory at any other location.
+            # is ignored. The images export FS_LICENSE as IMAGE_FS_LICENSE whether
+            # or not a license is bound there, so that value naming nothing is
+            # skipped. Any other value naming nothing, a directory or a broken
+            # link is an error: going on would run under the license the image
+            # bundles, not the one the operator chose.
             env_license = os.environ.get("FS_LICENSE")
-            if env_license:
+            if env_license == IMAGE_FS_LICENSE and not os.path.lexists(env_license):
+                logger.info(f"FS_LICENSE is set to the image default {env_license}, which has "
+                            "no license bound at it; trying the standard license locations")
+                env_license = None
+            elif env_license:
                 # A link whose target is missing (git-annex content not yet
                 # fetched) is a license that was meant to be supplied, like a
                 # directory. Checked before resolving, which loses the link.
@@ -265,20 +279,22 @@ class FreeSurferWrapper:
                 # runs from other directories, so a relative name must not be
                 # exported as it is; realpath, not abspath, so that ".." after
                 # a symlinked directory names the file the kernel opens.
-                env_license = os.path.realpath(env_license)
-                if not os.path.exists(env_license):
-                    message = (f"FS_LICENSE is set to {env_license}, which does not exist; "
-                               "trying the standard license locations")
-                    if env_license == IMAGE_FS_LICENSE:
-                        logger.info(message)
-                    else:
-                        logger.warning(message)
-                    env_license = None
+                resolved = os.path.realpath(env_license)
+                if not os.path.exists(resolved):
+                    shown = env_license if resolved == env_license else f"{env_license} ({resolved})"
+                    logger.error(f"FS_LICENSE is set to {shown}, which does not exist")
+                    raise FileNotFoundError(
+                        f"FreeSurfer license not found: FS_LICENSE is set to {shown}, which does "
+                        "not exist. Fix or unset FS_LICENSE, or pass --fs-license-file"
+                    )
+                env_license = resolved
             license_locations = [
                 loc for loc in (
                     env_license,
                     DOCKER_LICENSE,  # Docker mount location
-                    os.path.join(os.environ.get("FREESURFER_HOME", ""), "license.txt"),
+                    # absolute, so that recon-all, run from other directories,
+                    # reads the same file
+                    os.path.join(os.path.abspath(os.environ["FREESURFER_HOME"]), "license.txt"),
                     os.path.expanduser("~/.freesurfer.txt"),
                 ) if loc
             ]
